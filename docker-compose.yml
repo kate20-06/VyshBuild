@@ -1,0 +1,93 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: vyshbuild
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vyshbuild_dev_password}
+      POSTGRES_DB: postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/01-databases.sql:/docker-entrypoint-initdb.d/01-databases.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vyshbuild -d postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  minio:
+    image: ghcr.io/intikhab49/minio-from-source:RELEASE.2025-10-15T17-29-55Z
+    command: server /data --console-address ':9001'
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9001:9001"
+    restart: unless-stopped
+
+  minio-init:
+    image: ghcr.io/intikhab49/minio-from-source:RELEASE.2025-10-15T17-29-55Z
+    depends_on:
+      - minio
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        until mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}"; do sleep 2; done;
+        mc mb --ignore-existing local/submissions;
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+    restart: "no"
+
+  storage:
+    build:
+      context: .
+      dockerfile: Storage/Dockerfile
+    environment:
+      ConnectionStrings__Storage: Host=postgres;Port=5432;Database=storage_db;Username=vyshbuild;Password=${POSTGRES_PASSWORD:-vyshbuild_dev_password}
+      Minio__Endpoint: http://minio:9000
+      Minio__AccessKey: ${MINIO_ROOT_USER:-minioadmin}
+      Minio__SecretKey: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+      Minio__Bucket: submissions
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  analysis:
+    build:
+      context: .
+      dockerfile: Analysis/Dockerfile
+    environment:
+      ConnectionStrings__Analysis: Host=postgres;Port=5432;Database=analysis_db;Username=vyshbuild;Password=${POSTGRES_PASSWORD:-vyshbuild_dev_password}
+      Services__Storage: http://storage:8080
+    depends_on:
+      postgres:
+        condition: service_healthy
+      storage:
+        condition: service_started
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Gateway/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      Services__Storage: http://storage:8080
+      Services__Analysis: http://analysis:8080
+    depends_on:
+      storage:
+        condition: service_started
+      analysis:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  minio_data:
